@@ -383,16 +383,22 @@
 
       <div class="burn-box">
         <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;">
-          <strong style="font-size:0.9rem;">الترجمة التلقائية ودمج الفيديو</strong>
-          <div style="display:flex; gap:6px; flex-wrap:wrap;">
-            <button class="btn success sm" id="autoTranslateBtn" onclick="autoTranscribeAndTranslate()">🤖 ترجمة تلقائية للفيديو</button>
+          <strong style="font-size:0.9rem;">الترجمة التلقائية المجزأة ودمج الفيديو</strong>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+            <select id="segmentSecondsSelect" style="width:auto; padding:5px 8px; font-size:0.8rem;" title="مدة كل شريحة صوتية">
+              <option value="20">شريحة 20 ثانية</option>
+              <option value="30" selected>شريحة 30 ثانية</option>
+              <option value="60">شريحة 60 ثانية</option>
+            </select>
+            <button class="btn success sm" id="autoTranslateBtn" onclick="autoTranscribeByAudioSegments()">🤖 ترجمة مجزأة للصوت</button>
+            <button class="btn danger sm" id="stopAutoBtn" onclick="stopAutoTranslate()" style="display:none;">⏹️ إيقاف</button>
             <button class="btn primary sm" id="burnBtn" onclick="burnSubtitlesIntoVideo()">🎬 دمج وحرق الترجمة (MP4)</button>
           </div>
         </div>
         <div class="progress-wrap" id="burnProgressWrap">
           <div class="progress-bar" id="burnProgressBar"></div>
         </div>
-        <div class="burn-status" id="burnStatusText">الترجمة التلقائية تفرّغ الصوت وتترجمه إلى العربية؛ والدمج يحرق السطور داخل ملف MP4. يُنصح بتجربة المقاطع القصيرة والمتوسطة أولاً.</div>
+        <div class="burn-status" id="burnStatusText">يقسّم الصوت إلى شرائح زمنية ويعالج كل شريحة على حدة ويضيف سطورها فوراً إلى القائمة.</div>
       </div>
 
       <div class="quick-add">
@@ -440,6 +446,7 @@
   <script>
     const STORAGE_KEY = "standalone_video_translator_cues_v1";
     const MERGE_GAP_SECONDS = 0.8;
+    const TARGET_SAMPLE_RATE = 16000;
     const video = document.getElementById("videoPlayer");
     const liveCaption = document.getElementById("liveCaption");
     const timeReadout = document.getElementById("currentTimeReadout");
@@ -450,6 +457,7 @@
     let isDictating = false;
     let ffmpegInstance = null;
     let transcriberPipeline = null;
+    let cancelAutoTranslate = false;
 
     function showToast(msg) {
       const el = document.getElementById("toast");
@@ -591,14 +599,13 @@
       showToast(`تم دمج ${mergedCount} موضع من السطور المتقاربة`);
     }
 
-    async function extractAudio16kMono(file) {
+    async function decodeAudio16kMono(file) {
       const arrayBuffer = await file.arrayBuffer();
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctx = new AudioCtx();
       const decoded = await ctx.decodeAudioData(arrayBuffer);
-      const targetSampleRate = 16000;
-      const frameCount = Math.ceil(decoded.duration * targetSampleRate);
-      const offline = new OfflineAudioContext(1, frameCount, targetSampleRate);
+      const frameCount = Math.ceil(decoded.duration * TARGET_SAMPLE_RATE);
+      const offline = new OfflineAudioContext(1, frameCount, TARGET_SAMPLE_RATE);
       const source = offline.createBufferSource();
       source.buffer = decoded;
       source.connect(offline.destination);
@@ -623,7 +630,16 @@
       }
     }
 
-    async function autoTranscribeAndTranslate() {
+    function stopAutoTranslate() {
+      cancelAutoTranslate = true;
+      showToast("جاري إيقاف الترجمة المجزأة...");
+    }
+
+    function yieldToUI() {
+      return new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    async function autoTranscribeByAudioSegments() {
       if (!selectedVideoFile) {
         return showToast("اختر ملف فيديو أولاً");
       }
@@ -631,18 +647,22 @@
         return showToast("محرك التفريغ الصوتي لم يكتمل تحميله بعد");
       }
 
+      const segSec = Math.max(10, Number(document.getElementById("segmentSecondsSelect").value) || 30);
       const btn = document.getElementById("autoTranslateBtn");
+      const stopBtn = document.getElementById("stopAutoBtn");
       const progressWrap = document.getElementById("burnProgressWrap");
       const progressBar = document.getElementById("burnProgressBar");
       const statusEl = document.getElementById("burnStatusText");
 
+      cancelAutoTranslate = false;
       btn.disabled = true;
+      stopBtn.style.display = "inline-block";
       progressWrap.style.display = "block";
-      progressBar.style.width = "10%";
+      progressBar.style.width = "5%";
 
       try {
-        statusEl.textContent = "جاري استخراج الصوت من الفيديو وتجهيزه...";
-        const audioData = await extractAudio16kMono(selectedVideoFile);
+        statusEl.textContent = "جاري تجهيز المسار الصوتي وتقسيمه إلى شرائح...";
+        const pcm16k = await decodeAudio16kMono(selectedVideoFile);
 
         if (!transcriberPipeline) {
           statusEl.textContent = "جاري تحميل نموذج Whisper (قد يستغرق في المرة الأولى)...";
@@ -652,61 +672,84 @@
             {
               progress_callback: (p) => {
                 if (typeof p.progress === "number") {
-                  progressBar.style.width = `${Math.min(45, 10 + Math.round(p.progress * 0.35))}%`;
+                  progressBar.style.width = `${Math.min(20, 5 + Math.round(p.progress * 0.15))}%`;
                 }
               }
             }
           );
         }
 
-        progressBar.style.width = "50%";
-        statusEl.textContent = "جاري تفريغ الحوار وتحديد الأوقات تلقائياً...";
-        const output = await transcriberPipeline(audioData, {
-          return_timestamps: true,
-          chunk_length_s: 30,
-          stride_length_s: 5
-        });
-
-        const chunks = Array.isArray(output?.chunks) ? output.chunks : [];
-        if (!chunks.length) {
-          throw new Error("لم يتم اكتشاف حوار واضح في الفيديو");
-        }
-
-        const generated = [];
-        for (let i = 0; i < chunks.length; i++) {
-          const ch = chunks[i];
-          const [sSec, eSec] = Array.isArray(ch.timestamp) ? ch.timestamp : [0, 3];
-          const start = Number.isFinite(sSec) ? sSec : 0;
-          const end = Number.isFinite(eSec) && eSec > start ? eSec : start + 3;
-          const arText = await translateLineToArabic(ch.text || "");
-
-          if (arText) {
-            generated.push({
-              id: "cue_" + Date.now() + "_" + i + "_" + Math.random().toString(36).slice(2, 6),
-              start,
-              end,
-              text: arText
-            });
-          }
-
-          const pct = 50 + Math.round(((i + 1) / chunks.length) * 50);
-          progressBar.style.width = `${pct}%`;
-          statusEl.textContent = `جاري الترجمة إلى العربية... (${i + 1} / ${chunks.length})`;
-        }
-
-        cues = generated;
-        sortCues(false);
+        const samplesPerSegment = segSec * TARGET_SAMPLE_RATE;
+        const totalSegments = Math.max(1, Math.ceil(pcm16k.length / samplesPerSegment));
+        cues = [];
         saveLocal();
         renderCues();
-        updateLiveCaption();
-        statusEl.textContent = `اكتملت الترجمة التلقائية (${cues.length} سطر). يمكنك تعديل أي سطر أو تصديره/دمجه.`;
-        showToast("تمت الترجمة التلقائية للفيديو");
+
+        for (let segIdx = 0; segIdx < totalSegments; segIdx++) {
+          if (cancelAutoTranslate) {
+            statusEl.textContent = `تم إيقاف العملية عند الشريحة ${segIdx} من ${totalSegments}. السطور المنجزة محفوظة.`;
+            showToast("تم إيقاف الترجمة المجزأة");
+            break;
+          }
+
+          const startSample = segIdx * samplesPerSegment;
+          const endSample = Math.min(pcm16k.length, startSample + samplesPerSegment);
+          const segmentAudio = pcm16k.slice(startSample, endSample);
+          const segmentOffsetSec = segIdx * segSec;
+
+          const basePct = 20 + Math.round((segIdx / totalSegments) * 80);
+          progressBar.style.width = `${basePct}%`;
+          statusEl.textContent = `جاري تفريغ الشريحة الصوتية ${segIdx + 1} من ${totalSegments} (${formatTime(segmentOffsetSec)})...`;
+          await yieldToUI();
+
+          const output = await transcriberPipeline(segmentAudio, {
+            return_timestamps: true
+          });
+
+          const rawChunks = Array.isArray(output?.chunks) && output.chunks.length
+            ? output.chunks
+            : (output?.text ? [{ text: output.text, timestamp: [0, (endSample - startSample) / TARGET_SAMPLE_RATE] }] : []);
+
+          for (let i = 0; i < rawChunks.length; i++) {
+            if (cancelAutoTranslate) break;
+            const ch = rawChunks[i];
+            const [relStart, relEnd] = Array.isArray(ch.timestamp) ? ch.timestamp : [0, 3];
+            const start = segmentOffsetSec + (Number.isFinite(relStart) ? relStart : 0);
+            const end = segmentOffsetSec + (Number.isFinite(relEnd) && relEnd > relStart ? relEnd : (relStart || 0) + 3);
+            const arText = await translateLineToArabic(ch.text || "");
+
+            if (arText) {
+              cues.push({
+                id: "cue_" + Date.now() + "_" + segIdx + "_" + i + "_" + Math.random().toString(36).slice(2, 6),
+                start,
+                end,
+                text: arText
+              });
+            }
+          }
+
+          cues.sort((a, b) => a.start - b.start);
+          saveLocal();
+          renderCues();
+          updateLiveCaption();
+
+          const donePct = 20 + Math.round(((segIdx + 1) / totalSegments) * 80);
+          progressBar.style.width = `${donePct}%`;
+          await yieldToUI();
+        }
+
+        if (!cancelAutoTranslate) {
+          progressBar.style.width = "100%";
+          statusEl.textContent = `اكتملت الترجمة المجزأة لجميع الشرائح (${cues.length} سطر).`;
+          showToast("اكتملت الترجمة المجزأة للصوت");
+        }
       } catch (err) {
         console.error(err);
-        statusEl.textContent = "تعذر إتمام الترجمة التلقائية (قد يكون الملف طويلاً أو الصوت غير واضح).";
-        showToast("تعذر إتمام الترجمة التلقائية");
+        statusEl.textContent = "تعذر إتمام الترجمة المجزأة للصوت على هذا الملف.";
+        showToast("تعذر إتمام الترجمة المجزأة");
       } finally {
         btn.disabled = false;
+        stopBtn.style.display = "none";
       }
     }
 
@@ -794,7 +837,7 @@
       document.getElementById("cuesCount").textContent = cues.length;
 
       if (!cues.length) {
-        list.innerHTML = `<div class="empty-state">لا توجد سطور ترجمة بعد.<br>اختر فيديو واضغط «ترجمة تلقائية للفيديو» أو أضف سطراً يدوياً.</div>`;
+        list.innerHTML = `<div class="empty-state">لا توجد سطور ترجمة بعد.<br>اختر فيديو واضغط «ترجمة مجزأة للصوت» أو أضف سطراً يدوياً.</div>`;
         return;
       }
 
