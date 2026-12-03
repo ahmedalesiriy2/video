@@ -1019,24 +1019,16 @@
         }
       });
 
-      const baseCoreURL = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd";
       const workerBlobURL = await toBlobURL(
         "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/814.ffmpeg.js",
         "text/javascript"
       );
-      const coreBlobURL = await toBlobURL(
-        `${baseCoreURL}/ffmpeg-core.js`,
-        "text/javascript"
-      );
-      const wasmBlobURL = await toBlobURL(
-        `${baseCoreURL}/ffmpeg-core.wasm`,
-        "application/wasm"
-      );
+      const baseCoreURL = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd";
 
       await ffmpeg.load({
         classWorkerURL: workerBlobURL,
-        coreURL: coreBlobURL,
-        wasmURL: wasmBlobURL
+        coreURL: `${baseCoreURL}/ffmpeg-core.js`,
+        wasmURL: `${baseCoreURL}/ffmpeg-core.wasm`
       });
 
       ffmpegInstance = { ffmpeg, fetchFile };
