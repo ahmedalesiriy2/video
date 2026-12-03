@@ -1004,17 +1004,34 @@
         const inputExt = (selectedVideoFile.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
         const inputName = `input_video.${inputExt}`;
         const srtName = "subs.srt";
+        const fontName = "Cairo-Regular.ttf";
         const outputName = "output_subtitled.mp4";
 
-        statusEl.textContent = "جاري تجهيز ملفات الفيديو والترجمة...";
+        statusEl.textContent = "جاري تجهيز ملفات الفيديو والترجمة والخط العربي...";
         await ffmpeg.writeFile(inputName, await fetchFile(selectedVideoFile));
+
         const srtBlob = new Blob([buildSRTContent()], { type: "text/plain;charset=utf-8" });
         await ffmpeg.writeFile(srtName, await fetchFile(srtBlob));
 
-        statusEl.textContent = "جاري ترميز الفيديو ودمج الترجمة...";
+        try {
+          const fontRes = await fetch("https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf");
+          if (fontRes.ok) {
+            const fontBuf = new Uint8Array(await fontRes.arrayBuffer());
+            await ffmpeg.writeFile(fontName, fontBuf);
+          }
+        } catch (fontErr) {
+          console.warn("تعذر تحميل خط Cairo، سيتم المحاولة بالخط الافتراضي:", fontErr);
+        }
+
+        statusEl.textContent = "جاري ترميز الفيديو ودمج الترجمة العربية...";
+        const vfFilter = `subtitles=${srtName}:force_style='FontName=Cairo,FontSize=20,PrimaryColour=&H00FFFFFF,BackColour=&H80000000,BorderStyle=4,Outline=0,Shadow=0'`;
+
         await ffmpeg.exec([
           "-i", inputName,
-          "-vf", `subtitles=${srtName}`,
+          "-vf", vfFilter,
+          "-c:v", "libx264",
+          "-preset", "ultrafast",
+          "-crf", "23",
           "-c:a", "copy",
           outputName
         ]);
@@ -1032,8 +1049,9 @@
         statusEl.textContent = "تم دمج الترجمة وتنزيل ملف الفيديو بنجاح.";
         showToast("تم دمج الترجمة داخل الفيديو بنجاح");
       } catch (err) {
-        console.error(err);
-        statusEl.textContent = "تعذر إتمام الدمج داخل المتصفح (قد يكون بسبب حجم الملف أو قيود المتصفح/الخطوط).";
+        console.error("FFmpeg burn error:", err);
+        const detail = err?.message ? ` (${err.message})` : "";
+        statusEl.textContent = `تعذر إتمام الدمج داخل المتصفح${detail}. يمكنك تصدير ملف SRT ودمجه محلياً أو تجربة مقطع أقصر.`;
         showToast("تعذر دمج الترجمة داخل الفيديو");
       } finally {
         burnBtn.disabled = false;
