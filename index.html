@@ -383,14 +383,19 @@
 
       <div class="burn-box">
         <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;">
-          <strong style="font-size:0.9rem;">الترجمة التلقائية المجزأة ودمج الفيديو</strong>
+          <strong style="font-size:0.9rem;">ترجمة الكلام فقط ودمج الفيديو</strong>
           <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
             <select id="segmentSecondsSelect" style="width:auto; padding:5px 8px; font-size:0.8rem;" title="مدة كل شريحة صوتية">
               <option value="20">شريحة 20 ثانية</option>
               <option value="30" selected>شريحة 30 ثانية</option>
               <option value="60">شريحة 60 ثانية</option>
             </select>
-            <button class="btn success sm" id="autoTranslateBtn" onclick="autoTranscribeByAudioSegments()">🤖 ترجمة مجزأة للصوت</button>
+            <select id="speechSensitivitySelect" style="width:auto; padding:5px 8px; font-size:0.8rem;" title="حساسية التقاط الكلام وتجاهل الصمت">
+              <option value="0.012">حساسية عالية (كلام خافت)</option>
+              <option value="0.02" selected>حساسية متوازنة</option>
+              <option value="0.035">حساسية صارمة (كلام واضح فقط)</option>
+            </select>
+            <button class="btn success sm" id="autoTranslateBtn" onclick="autoTranscribeSpeechOnly()">🗣️ ترجمة الكلام فقط</button>
             <button class="btn danger sm" id="stopAutoBtn" onclick="stopAutoTranslate()" style="display:none;">⏹️ إيقاف</button>
             <button class="btn primary sm" id="burnBtn" onclick="burnSubtitlesIntoVideo()">🎬 دمج وحرق الترجمة (MP4)</button>
           </div>
@@ -398,7 +403,7 @@
         <div class="progress-wrap" id="burnProgressWrap">
           <div class="progress-bar" id="burnProgressBar"></div>
         </div>
-        <div class="burn-status" id="burnStatusText">يقسّم الصوت إلى شرائح زمنية ويعالج كل شريحة على حدة ويضيف سطورها فوراً إلى القائمة.</div>
+        <div class="burn-status" id="burnStatusText">يتجاهل المقاطع الصامتة والضوضاء غير الكلامية ويترجم الحوار المنطوق فقط إلى العربية.</div>
       </div>
 
       <div class="quick-add">
@@ -615,31 +620,53 @@
       return rendered.getChannelData(0);
     }
 
-    async function translateLineToArabic(text) {
-      const clean = String(text || "").trim();
+    function computeRms(samples) {
+      if (!samples || !samples.length) return 0;
+      let sumSq = 0;
+      for (let i = 0; i < samples.length; i++) {
+        const v = samples[i];
+        sumSq += v * v;
+      }
+      return Math.sqrt(sumSq / samples.length);
+    }
+
+    function isLikelySpeechText(text) {
+      const clean = String(text || "")
+        .replace(/\[[^\]]*\]|\([^\)]*\)|♪|♫/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
       if (!clean) return "";
+      const lettersOnly = clean.replace(/[^\p{L}]/gu, "");
+      if (lettersOnly.length < 2) return "";
+      return clean;
+    }
+
+    async function translateLineToArabic(text) {
+      const speechText = isLikelySpeechText(text);
+      if (!speechText) return "";
       try {
-        const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(clean)}&langpair=autodetect|ar`;
+        const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(speechText)}&langpair=autodetect|ar`;
         const res = await fetch(url);
-        if (!res.ok) return clean;
+        if (!res.ok) return speechText;
         const data = await res.json();
         const translated = data?.responseData?.translatedText;
-        return translated && translated.trim() ? translated.trim() : clean;
+        const cleanTranslated = isLikelySpeechText(translated);
+        return cleanTranslated || speechText;
       } catch {
-        return clean;
+        return speechText;
       }
     }
 
     function stopAutoTranslate() {
       cancelAutoTranslate = true;
-      showToast("جاري إيقاف الترجمة المجزأة...");
+      showToast("جاري إيقاف ترجمة الكلام...");
     }
 
     function yieldToUI() {
       return new Promise((resolve) => setTimeout(resolve, 25));
     }
 
-    async function autoTranscribeByAudioSegments() {
+    async function autoTranscribeSpeechOnly() {
       if (!selectedVideoFile) {
         return showToast("اختر ملف فيديو أولاً");
       }
@@ -648,6 +675,7 @@
       }
 
       const segSec = Math.max(10, Number(document.getElementById("segmentSecondsSelect").value) || 30);
+      const rmsThreshold = Number(document.getElementById("speechSensitivitySelect").value) || 0.02;
       const btn = document.getElementById("autoTranslateBtn");
       const stopBtn = document.getElementById("stopAutoBtn");
       const progressWrap = document.getElementById("burnProgressWrap");
@@ -661,7 +689,7 @@
       progressBar.style.width = "5%";
 
       try {
-        statusEl.textContent = "جاري تجهيز المسار الصوتي وتقسيمه إلى شرائح...";
+        statusEl.textContent = "جاري تجهيز المسار الصوتي وتحديد مقاطع الكلام...";
         const pcm16k = await decodeAudio16kMono(selectedVideoFile);
 
         if (!transcriberPipeline) {
@@ -687,8 +715,8 @@
 
         for (let segIdx = 0; segIdx < totalSegments; segIdx++) {
           if (cancelAutoTranslate) {
-            statusEl.textContent = `تم إيقاف العملية عند الشريحة ${segIdx} من ${totalSegments}. السطور المنجزة محفوظة.`;
-            showToast("تم إيقاف الترجمة المجزأة");
+            statusEl.textContent = `تم الإيقاف عند الشريحة ${segIdx} من ${totalSegments}. السطور المنجزة محفوظة.`;
+            showToast("تم إيقاف ترجمة الكلام");
             break;
           }
 
@@ -699,7 +727,14 @@
 
           const basePct = 20 + Math.round((segIdx / totalSegments) * 80);
           progressBar.style.width = `${basePct}%`;
-          statusEl.textContent = `جاري تفريغ الشريحة الصوتية ${segIdx + 1} من ${totalSegments} (${formatTime(segmentOffsetSec)})...`;
+
+          if (computeRms(segmentAudio) < rmsThreshold) {
+            statusEl.textContent = `تم تخطي شريحة صامتة (${segIdx + 1} من ${totalSegments})...`;
+            await yieldToUI();
+            continue;
+          }
+
+          statusEl.textContent = `جاري التقاط الكلام في الشريحة ${segIdx + 1} من ${totalSegments} (${formatTime(segmentOffsetSec)})...`;
           await yieldToUI();
 
           const output = await transcriberPipeline(segmentAudio, {
@@ -740,13 +775,13 @@
 
         if (!cancelAutoTranslate) {
           progressBar.style.width = "100%";
-          statusEl.textContent = `اكتملت الترجمة المجزأة لجميع الشرائح (${cues.length} سطر).`;
-          showToast("اكتملت الترجمة المجزأة للصوت");
+          statusEl.textContent = `اكتملت ترجمة الكلام (${cues.length} سطر).`;
+          showToast("اكتملت ترجمة الكلام فقط");
         }
       } catch (err) {
         console.error(err);
-        statusEl.textContent = "تعذر إتمام الترجمة المجزأة للصوت على هذا الملف.";
-        showToast("تعذر إتمام الترجمة المجزأة");
+        statusEl.textContent = "تعذر إتمام ترجمة الكلام على هذا الملف.";
+        showToast("تعذر إتمام ترجمة الكلام");
       } finally {
         btn.disabled = false;
         stopBtn.style.display = "none";
@@ -837,7 +872,7 @@
       document.getElementById("cuesCount").textContent = cues.length;
 
       if (!cues.length) {
-        list.innerHTML = `<div class="empty-state">لا توجد سطور ترجمة بعد.<br>اختر فيديو واضغط «ترجمة مجزأة للصوت» أو أضف سطراً يدوياً.</div>`;
+        list.innerHTML = `<div class="empty-state">لا توجد سطور ترجمة بعد.<br>اختر فيديو واضغط «ترجمة الكلام فقط» أو أضف سطراً يدوياً.</div>`;
         return;
       }
 
