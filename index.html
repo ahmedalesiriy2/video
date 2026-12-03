@@ -197,29 +197,6 @@
       padding: 12px;
     }
 
-    .burn-range-row {
-      margin-top: 10px;
-      padding-top: 10px;
-      border-top: 1px solid var(--border);
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-      font-size: 0.82rem;
-    }
-
-    .burn-range-row input[type="number"] {
-      width: 82px;
-      background: var(--panel);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 4px 6px;
-      font-family: ui-monospace, monospace;
-      font-size: 0.82rem;
-      direction: ltr;
-    }
-
     .burn-status {
       font-size: 0.85rem;
       color: #cbd5e1;
@@ -407,9 +384,9 @@
 
       <div class="burn-box">
         <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;">
-          <strong style="font-size:0.9rem;">ترجمة الكلام فقط ودمج الفيديو</strong>
+          <strong style="font-size:0.9rem;">ترجمة الكلام فقط ودمج الفيديو على شرائح</strong>
           <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-            <select id="segmentSecondsSelect" style="width:auto; padding:5px 8px; font-size:0.8rem;" title="مدة كل شريحة صوتية">
+            <select id="segmentSecondsSelect" style="width:auto; padding:5px 8px; font-size:0.8rem;" title="مدة كل شريحة في الترجمة والدمج">
               <option value="20">شريحة 20 ثانية</option>
               <option value="30" selected>شريحة 30 ثانية</option>
               <option value="60">شريحة 60 ثانية</option>
@@ -420,29 +397,14 @@
               <option value="0.035">حساسية صارمة (كلام واضح فقط)</option>
             </select>
             <button class="btn success sm" id="autoTranslateBtn" onclick="autoTranscribeSpeechOnly()">🗣️ ترجمة الكلام فقط</button>
-            <button class="btn danger sm" id="stopAutoBtn" onclick="stopAutoTranslate()" style="display:none;">⏹️ إيقاف</button>
-            <button class="btn primary sm" id="burnBtn" onclick="burnSubtitlesIntoVideo()">🎬 دمج وحرق الترجمة (MP4)</button>
+            <button class="btn danger sm" id="stopAutoBtn" onclick="stopActiveProcess()" style="display:none;">⏹️ إيقاف</button>
+            <button class="btn primary sm" id="burnBtn" onclick="burnSubtitlesInSegmentsAndMerge()">🎬 دمج وحرق الترجمة (MP4)</button>
           </div>
         </div>
-
-        <div class="burn-range-row">
-          <span style="color:var(--muted); font-weight:600;">نطاق حرق MP4 (بالثواني):</span>
-          <label style="margin:0; display:inline-flex; align-items:center; gap:4px;">
-            من
-            <input type="number" id="burnStartSec" value="0" min="0" step="1" />
-          </label>
-          <label style="margin:0; display:inline-flex; align-items:center; gap:4px;">
-            إلى
-            <input type="number" id="burnEndSec" value="60" min="1" step="1" placeholder="الكل" />
-          </label>
-          <button class="btn sm" type="button" onclick="setBurnRangeFirst60()">أول 60ث</button>
-          <button class="btn sm" type="button" onclick="setBurnRangeFull()">كامل الفيديو</button>
-        </div>
-
         <div class="progress-wrap" id="burnProgressWrap">
           <div class="progress-bar" id="burnProgressBar"></div>
         </div>
-        <div class="burn-status" id="burnStatusText">يتجاهل المقاطع الصامتة والضوضاء غير الكلامية ويترجم الحوار المنطوق فقط إلى العربية.</div>
+        <div class="burn-status" id="burnStatusText">يحرق الترجمة شريحة تلو الأخرى لتخفيف ضغط الذاكرة ثم يدمج كل الشرائح في ملف MP4 واحد.</div>
       </div>
 
       <div class="quick-add">
@@ -500,8 +462,9 @@
     let recognition = null;
     let isDictating = false;
     let ffmpegInstance = null;
+    let fontLoadedInFFmpeg = false;
     let transcriberPipeline = null;
-    let cancelAutoTranslate = false;
+    let cancelProcess = false;
 
     function showToast(msg) {
       const el = document.getElementById("toast");
@@ -558,21 +521,8 @@
       const objectUrl = URL.createObjectURL(file);
       video.src = objectUrl;
       document.getElementById("videoFileName").textContent = file.name;
-      document.getElementById("burnStartSec").value = "0";
-      document.getElementById("burnEndSec").value = "60";
       showToast("تم تحميل الفيديو محلياً بنجاح");
     });
-
-    function setBurnRangeFirst60() {
-      document.getElementById("burnStartSec").value = "0";
-      document.getElementById("burnEndSec").value = "60";
-    }
-
-    function setBurnRangeFull() {
-      document.getElementById("burnStartSec").value = "0";
-      const dur = Number.isFinite(video.duration) && video.duration > 0 ? Math.ceil(video.duration) : "";
-      document.getElementById("burnEndSec").value = dur ? String(dur) : "";
-    }
 
     document.getElementById("srtFileInput").addEventListener("change", async (e) => {
       const files = Array.from(e.target.files || []);
@@ -709,9 +659,9 @@
       }
     }
 
-    function stopAutoTranslate() {
-      cancelAutoTranslate = true;
-      showToast("جاري إيقاف ترجمة الكلام...");
+    function stopActiveProcess() {
+      cancelProcess = true;
+      showToast("جاري إيقاف العملية...");
     }
 
     function yieldToUI() {
@@ -728,14 +678,16 @@
 
       const segSec = Math.max(10, Number(document.getElementById("segmentSecondsSelect").value) || 30);
       const rmsThreshold = Number(document.getElementById("speechSensitivitySelect").value) || 0.02;
-      const btn = document.getElementById("autoTranslateBtn");
+      const autoBtn = document.getElementById("autoTranslateBtn");
+      const burnBtn = document.getElementById("burnBtn");
       const stopBtn = document.getElementById("stopAutoBtn");
       const progressWrap = document.getElementById("burnProgressWrap");
       const progressBar = document.getElementById("burnProgressBar");
       const statusEl = document.getElementById("burnStatusText");
 
-      cancelAutoTranslate = false;
-      btn.disabled = true;
+      cancelProcess = false;
+      autoBtn.disabled = true;
+      burnBtn.disabled = true;
       stopBtn.style.display = "inline-block";
       progressWrap.style.display = "block";
       progressBar.style.width = "5%";
@@ -766,7 +718,7 @@
         renderCues();
 
         for (let segIdx = 0; segIdx < totalSegments; segIdx++) {
-          if (cancelAutoTranslate) {
+          if (cancelProcess) {
             statusEl.textContent = `تم الإيقاف عند الشريحة ${segIdx} من ${totalSegments}. السطور المنجزة محفوظة.`;
             showToast("تم إيقاف ترجمة الكلام");
             break;
@@ -798,7 +750,7 @@
             : (output?.text ? [{ text: output.text, timestamp: [0, (endSample - startSample) / TARGET_SAMPLE_RATE] }] : []);
 
           for (let i = 0; i < rawChunks.length; i++) {
-            if (cancelAutoTranslate) break;
+            if (cancelProcess) break;
             const ch = rawChunks[i];
             const [relStart, relEnd] = Array.isArray(ch.timestamp) ? ch.timestamp : [0, 3];
             const start = segmentOffsetSec + (Number.isFinite(relStart) ? relStart : 0);
@@ -825,7 +777,7 @@
           await yieldToUI();
         }
 
-        if (!cancelAutoTranslate) {
+        if (!cancelProcess) {
           progressBar.style.width = "100%";
           statusEl.textContent = `اكتملت ترجمة الكلام (${cues.length} سطر).`;
           showToast("اكتملت ترجمة الكلام فقط");
@@ -835,7 +787,8 @@
         statusEl.textContent = "تعذر إتمام ترجمة الكلام على هذا الملف.";
         showToast("تعذر إتمام ترجمة الكلام");
       } finally {
-        btn.disabled = false;
+        autoBtn.disabled = false;
+        burnBtn.disabled = false;
         stopBtn.style.display = "none";
       }
     }
@@ -972,7 +925,7 @@
 
     video.addEventListener("timeupdate", updateLiveCaption);
 
-    function buildSRTContentForRange(startSec = 0, endSec = Infinity) {
+    function buildSRTContentForRange(startSec, endSec) {
       const sorted = cues.slice().sort((a, b) => a.start - b.start);
       const sliced = [];
 
@@ -991,7 +944,12 @@
     }
 
     function buildSRTContent() {
-      return buildSRTContentForRange(0, Infinity);
+      const sorted = cues.slice().sort((a, b) => a.start - b.start);
+      return sorted.map((c, idx) => {
+        const s = formatTime(c.start).replace(".", ",");
+        const e = formatTime(c.end).replace(".", ",");
+        return `${idx + 1}\n${s} --> ${e}\n${c.text}\n`;
+      }).join("\n");
     }
 
     function exportSRT() {
@@ -1022,6 +980,27 @@
       URL.revokeObjectURL(url);
     }
 
+    async function getVideoDurationSeconds(file) {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        return video.duration;
+      }
+      return new Promise((resolve) => {
+        const tempVid = document.createElement("video");
+        tempVid.preload = "metadata";
+        const tempUrl = URL.createObjectURL(file);
+        tempVid.src = tempUrl;
+        tempVid.onloadedmetadata = () => {
+          const d = Number.isFinite(tempVid.duration) && tempVid.duration > 0 ? tempVid.duration : 60;
+          URL.revokeObjectURL(tempUrl);
+          resolve(d);
+        };
+        tempVid.onerror = () => {
+          URL.revokeObjectURL(tempUrl);
+          resolve(60);
+        };
+      });
+    }
+
     async function ensureFFmpegLoaded(statusEl) {
       if (ffmpegInstance) return ffmpegInstance;
       const { FFmpeg } = window.FFmpegWASM || {};
@@ -1035,8 +1014,9 @@
       ffmpeg.on("progress", ({ progress }) => {
         const pct = Math.max(0, Math.min(100, Math.round((progress || 0) * 100)));
         const bar = document.getElementById("burnProgressBar");
-        if (bar) bar.style.width = `${pct}%`;
-        statusEl.textContent = `جاري دمج الترجمة داخل الفيديو... ${pct}%`;
+        if (bar && !bar.dataset.managedBySegments) {
+          bar.style.width = `${pct}%`;
+        }
       });
 
       const baseCoreURL = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd";
@@ -1063,7 +1043,13 @@
       return ffmpegInstance;
     }
 
-    async function burnSubtitlesIntoVideo() {
+    async function safeDeleteFFmpegFile(ffmpeg, filename) {
+      try {
+        await ffmpeg.deleteFile(filename);
+      } catch {}
+    }
+
+    async function burnSubtitlesInSegmentsAndMerge() {
       if (!selectedVideoFile) {
         return showToast("اختر ملف فيديو أولاً");
       }
@@ -1071,86 +1057,145 @@
         return showToast("أضف سطور ترجمة أولاً قبل الدمج");
       }
 
-      const rawStart = Number(document.getElementById("burnStartSec").value);
-      const rawEnd = Number(document.getElementById("burnEndSec").value);
-      const startSec = Number.isFinite(rawStart) && rawStart >= 0 ? rawStart : 0;
-      const hasEnd = rawEnd > startSec && Number.isFinite(rawEnd);
-      const endSec = hasEnd ? rawEnd : Infinity;
-
+      const segSec = Math.max(10, Number(document.getElementById("segmentSecondsSelect").value) || 30);
+      const autoBtn = document.getElementById("autoTranslateBtn");
       const burnBtn = document.getElementById("burnBtn");
+      const stopBtn = document.getElementById("stopAutoBtn");
       const progressWrap = document.getElementById("burnProgressWrap");
       const progressBar = document.getElementById("burnProgressBar");
       const statusEl = document.getElementById("burnStatusText");
 
+      cancelProcess = false;
+      autoBtn.disabled = true;
       burnBtn.disabled = true;
+      stopBtn.style.display = "inline-block";
       progressWrap.style.display = "block";
+      progressBar.dataset.managedBySegments = "1";
       progressBar.style.width = "5%";
+
+      const createdSegmentFiles = [];
+      let ffmpegRef = null;
+      const inputExt = (selectedVideoFile.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
+      const inputName = `input_video.${inputExt}`;
+      const fontName = "Cairo-Regular.ttf";
+      const concatListName = "concat_list.txt";
+      const finalMergedName = "final_subtitled.mp4";
 
       try {
         const { ffmpeg, fetchFile } = await ensureFFmpegLoaded(statusEl);
-        const inputExt = (selectedVideoFile.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
-        const inputName = `input_video.${inputExt}`;
-        const srtName = "subs.srt";
-        const fontName = "Cairo-Regular.ttf";
-        const outputName = "output_subtitled.mp4";
+        ffmpegRef = ffmpeg;
 
-        statusEl.textContent = "جاري تجهيز ملفات الفيديو والترجمة والخط العربي...";
+        statusEl.textContent = "جاري تجهيز ملف الفيديو والخط العربي داخل المتصفح...";
         await ffmpeg.writeFile(inputName, await fetchFile(selectedVideoFile));
 
-        const srtText = buildSRTContentForRange(startSec, endSec);
-        const srtBlob = new Blob([srtText], { type: "text/plain;charset=utf-8" });
-        await ffmpeg.writeFile(srtName, await fetchFile(srtBlob));
-
-        try {
-          const fontRes = await fetch("https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf");
-          if (fontRes.ok) {
-            const fontBuf = new Uint8Array(await fontRes.arrayBuffer());
-            await ffmpeg.writeFile(fontName, fontBuf);
+        if (!fontLoadedInFFmpeg) {
+          try {
+            const fontRes = await fetch("https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf");
+            if (fontRes.ok) {
+              const fontBuf = new Uint8Array(await fontRes.arrayBuffer());
+              await ffmpeg.writeFile(fontName, fontBuf);
+              fontLoadedInFFmpeg = true;
+            }
+          } catch (fontErr) {
+            console.warn("تعذر تحميل خط Cairo، سيتم المحاولة بالخط الافتراضي:", fontErr);
           }
-        } catch (fontErr) {
-          console.warn("تعذر تحميل خط Cairo، سيتم المحاولة بالخط الافتراضي:", fontErr);
         }
 
-        statusEl.textContent = "جاري ترميز الفيديو ودمج الترجمة العربية...";
-        const vfFilter = `subtitles=${srtName}:force_style='FontName=Cairo,FontSize=20,PrimaryColour=&H00FFFFFF,BackColour=&H80000000,BorderStyle=4,Outline=0,Shadow=0'`;
+        const totalDuration = await getVideoDurationSeconds(selectedVideoFile);
+        const totalSegments = Math.max(1, Math.ceil(totalDuration / segSec));
 
-        const args = ["-i", inputName];
-        if (startSec > 0) {
-          args.push("-ss", String(startSec));
+        for (let segIdx = 0; segIdx < totalSegments; segIdx++) {
+          if (cancelProcess) {
+            statusEl.textContent = `تم إيقاف الحرق عند الشريحة ${segIdx} من ${totalSegments}.`;
+            showToast("تم إيقاف عملية الدمج");
+            return;
+          }
+
+          const segStart = segIdx * segSec;
+          const actualDur = Math.min(segSec, Math.max(0.5, totalDuration - segStart));
+          const segEnd = segStart + actualDur;
+          const segSrtName = `seg_${segIdx}.srt`;
+          const segOutName = `seg_${segIdx}.mp4`;
+
+          statusEl.textContent = `جاري حرق الترجمة في الشريحة ${segIdx + 1} من ${totalSegments} (${formatTime(segStart)})...`;
+          await yieldToUI();
+
+          const segSrtText = buildSRTContentForRange(segStart, segEnd);
+          const srtBlob = new Blob([segSrtText], { type: "text/plain;charset=utf-8" });
+          await ffmpeg.writeFile(segSrtName, await fetchFile(srtBlob));
+
+          const vfFilter = `subtitles=${segSrtName}:force_style='FontName=Cairo,FontSize=20,PrimaryColour=&H00FFFFFF,BackColour=&H80000000,BorderStyle=4,Outline=0,Shadow=0'`;
+
+          await ffmpeg.exec([
+            "-ss", String(segStart),
+            "-t", String(actualDur),
+            "-i", inputName,
+            "-vf", vfFilter,
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "23",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            segOutName
+          ]);
+
+          await safeDeleteFFmpegFile(ffmpeg, segSrtName);
+          createdSegmentFiles.push(segOutName);
+
+          const burnPct = 10 + Math.round(((segIdx + 1) / totalSegments) * 75);
+          progressBar.style.width = `${burnPct}%`;
+          await yieldToUI();
         }
-        if (hasEnd) {
-          args.push("-t", String(endSec - startSec));
+
+        if (!createdSegmentFiles.length) {
+          throw new Error("لم يتم إنتاج أي شرائح مدمجة");
         }
-        args.push(
-          "-vf", vfFilter,
-          "-c:v", "libx264",
-          "-preset", "ultrafast",
-          "-crf", "23",
-          "-c:a", "copy",
-          outputName
-        );
 
-        await ffmpeg.exec(args);
+        statusEl.textContent = `جاري دمج وتجميع كل الشرائح (${createdSegmentFiles.length}) في ملف فيديو واحد...`;
+        progressBar.style.width = "90%";
+        await yieldToUI();
 
-        const data = await ffmpeg.readFile(outputName);
-        const outBlob = new Blob([data.buffer], { type: "video/mp4" });
+        const listLines = createdSegmentFiles.map((f) => `file '${f}'`).join("\n");
+        await ffmpeg.writeFile(concatListName, new TextEncoder().encode(listLines));
+
+        await ffmpeg.exec([
+          "-f", "concat",
+          "-safe", "0",
+          "-i", concatListName,
+          "-c", "copy",
+          finalMergedName
+        ]);
+
+        const mergedData = await ffmpeg.readFile(finalMergedName);
+        const outBlob = new Blob([mergedData.buffer], { type: "video/mp4" });
         const outUrl = URL.createObjectURL(outBlob);
         const a = document.createElement("a");
         a.href = outUrl;
-        a.download = hasEnd ? `subtitled_${startSec}s_to_${endSec}s.mp4` : "subtitled_video.mp4";
+        a.download = "subtitled_merged_video.mp4";
         a.click();
         URL.revokeObjectURL(outUrl);
 
         progressBar.style.width = "100%";
-        statusEl.textContent = "تم دمج الترجمة وتنزيل ملف الفيديو بنجاح.";
-        showToast("تم دمج الترجمة داخل الفيديو بنجاح");
+        statusEl.textContent = `تم حرق ${createdSegmentFiles.length} شريحة ودمجها في ملف فيديو واحد وتنزيله بنجاح.`;
+        showToast("تم دمج كل الشرائح في ملف فيديو واحد");
       } catch (err) {
-        console.error("FFmpeg burn error:", err);
+        console.error("Segmented FFmpeg burn/merge error:", err);
         const detail = err?.message ? ` (${err.message})` : "";
-        statusEl.textContent = `تعذر إتمام الدمج داخل المتصفح${detail}. يمكنك تصدير ملف SRT ودمجه محلياً أو تقليص النطاق الزمني.`;
-        showToast("تعذر دمج الترجمة داخل الفيديو");
+        statusEl.textContent = `تعذر إتمام الدمج على الشرائح داخل المتصفح${detail}. يمكنك تصدير ملف SRT أو تجربة مدة شريحة أقصر (20 ثانية).`;
+        showToast("تعذر إتمام الدمج على الشرائح");
       } finally {
+        if (ffmpegRef) {
+          await safeDeleteFFmpegFile(ffmpegRef, inputName);
+          await safeDeleteFFmpegFile(ffmpegRef, concatListName);
+          await safeDeleteFFmpegFile(ffmpegRef, finalMergedName);
+          for (const segFile of createdSegmentFiles) {
+            await safeDeleteFFmpegFile(ffmpegRef, segFile);
+          }
+        }
+        delete progressBar.dataset.managedBySegments;
+        autoBtn.disabled = false;
         burnBtn.disabled = false;
+        stopBtn.style.display = "none";
       }
     }
 
